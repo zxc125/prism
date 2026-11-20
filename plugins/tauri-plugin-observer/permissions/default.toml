@@ -6,6 +6,7 @@ permissions = [
     "allow-is-recording-active",
     "allow-begin-segment",
     "allow-append-events",
+    "allow-append-events-raw",
     "allow-bind-session",
     "allow-session-id",
     "allow-notify-segment-start",

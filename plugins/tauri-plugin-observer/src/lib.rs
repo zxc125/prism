@@ -142,6 +142,8 @@ pub fn init_with<R: Runtime>(config: ObserverConfig) -> TauriPlugin<R> {
             commands::is_recording_active,
             commands::begin_segment,
             commands::append_events,
+            // P26 ⑤：raw 批直写（原始字节 IPC，宿主零值树——内存棘轮治理 G1 主刀）
+            commands::append_events_raw,
             // P16：只读命令，Local 模式限定（外部应用本地落盘 -> 导出 bundle 闭环）
             commands::list_sessions,
             commands::export_session,

@@ -129,6 +129,9 @@ await ctrl.stop();
 | `autoStart` | `boolean` | ➖ | — | **主窗口传 `true`**：启动会话（HttpSink.startSession + 插件 bind_session 广播）。**子窗口不传**：等待 `recording-session` 广播拿到 sessionId 后自启 |
 | `signals` | `SignalSet` | ➖ | `"all"` | 诊断信号开关，同 Web SDK |
 | `recording` | `RecordingOptions` | ➖ | — | 录制量控（三档 profile + domBlocks），同 [Web SDK](./web#录制量控-recording)；缺省 = 全量录制 |
+| `flushIntervalMs` | `number` | ➖ | `1000` | flush 间隔（P26 ⑦）：事件缓冲多少毫秒发一批。调大减少批次数（IPC/分配开销更低），代价是断电/崩溃时未发送缓冲的丢失窗口变大 |
+| `maxSegmentDurationMs` | `number` | ➖ | — | 段级轮转（P26 ⑥）：当前段时长超阈即自动 stop→start 开新段（新段自带全量快照，可独立回放）。长挂常录场景防单段/单文件无界增长。缺省 = 不轮转。注意：每切段新增 ≈1.6MB 级段首快照流量，阈值过小有体积反弹，建议 ≥30 分钟 |
+| `maxSegmentBytes` | `number` | ➖ | — | 段级轮转（P26 ⑥）：当前段累计写入字节超阈即轮转，语义同上。常与 `maxSegmentDurationMs` 二选一或并用（先到先轮转）。**并用时通常字节阈先到**：请按实际写速折算——如 0.8 MB/s 级负载下 512 MB ≈ 10.7 分钟即触发一轮，会显著加密轮转节奏（建议单旋钮起步） |
 | `gating` | `"manual"` | ➖ | — | 手动档段门控（见[下节](#手动档段门控-p17)）：会话广播与挂载兜底不再自动开段，段边界由宿主经 controller 驱动；缺省 = 常录 |
 | `meta` | `object` | ➖ | — | 透传到 session meta 的额外字段 |
 

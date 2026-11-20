@@ -4,6 +4,7 @@ const COMMANDS: &[&str] = &[
     "is_recording_active",
     "begin_segment",
     "append_events",
+    "append_events_raw",
     "bind_session",
     "session_id",
     "notify_segment_start",

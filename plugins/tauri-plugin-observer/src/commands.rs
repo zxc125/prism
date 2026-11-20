@@ -3,7 +3,9 @@
 //!
 //! 命令泛型 `R: Runtime` 以适配任意宿主 runtime（与 tauri-plugin-opener 一致）。
 
-use std::io::Write as _;
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
+use std::path::Path;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -73,8 +75,11 @@ pub fn start_session<R: Runtime>(
     let id = format!("{}", now_ms());
     let started_at = now_ms();
     // P20：第一段锁内整 clone config——下方解析落盘根在锁外，无法持 `&s.config`
-    let cfg = {
+    // P26 ⑤（D4）：防御性回收上一会话残留句柄（stop_session 已 drain，此处兜底
+    // 强杀/异常路径）；drain 出的句柄在锁外 drop（BufWriter drop 冲刷是 IO，不持锁）。
+    let (cfg, stale_writers) = {
         let mut s = state.lock().map_err(|e| e.to_string())?;
+        let stale_writers = s.drain_writers();
         s.id = Some(id.clone());
         s.started_at = started_at;
         s.active = true;
@@ -82,8 +87,9 @@ pub fn start_session<R: Runtime>(
         s.current.clear();
         s.remote_session_id = None;
         s.dir = None;
-        s.config.clone()
+        (s.config.clone(), stale_writers)
     };
+    drop(stale_writers);
 
     let dir = if cfg.mode == Mode::Local {
         // meta 合并在建目录前：非 object 宿主 meta 干净失败，不留半目录（P22）
@@ -165,11 +171,14 @@ pub fn session_id(state: State<'_, SessionState>) -> Result<Option<String>, Stri
 /// 两者都广播 `recording-session{active:false}`。
 #[tauri::command]
 pub fn stop_session<R: Runtime>(app: AppHandle<R>, state: State<'_, SessionState>) -> Result<(), String> {
-    let (dir, mode) = {
+    let (dir, mode, retired_writers) = {
         let mut s = state.lock().map_err(|e| e.to_string())?;
         s.active = false;
         s.remote_session_id = None;
         let open_segs: Vec<(String, String)> = s.current.drain().collect();
+        // P26 ⑤（D4）：句柄全量回收——写侧本无事件缓存，这里冲刷的是各段 BufWriter
+        // 残留缓冲（≤256KB/段）；锁内只收集，drop 冲刷在锁外。
+        let retired_writers = s.drain_writers();
         if let Some(dir) = &s.dir {
             let now = now_ms();
             for (label, seg) in open_segs {
@@ -179,8 +188,9 @@ pub fn stop_session<R: Runtime>(app: AppHandle<R>, state: State<'_, SessionState
                 );
             }
         }
-        (s.dir.clone(), s.config.mode)
+        (s.dir.clone(), s.config.mode, retired_writers)
     };
+    drop(retired_writers); // 锁外冲刷
     if mode == Mode::Local {
         if let Some(dir) = dir {
             // finalize_session 即 read-modify-write 只补 endedAt（storage.rs），等价于方案
@@ -209,7 +219,7 @@ pub fn begin_segment<R: Runtime>(
     window: Window<R>,
 ) -> Result<String, String> {
     let label = window.label().to_string();
-    let (seg, dir, mode) = {
+    let (seg, dir, mode, retired_writer) = {
         let mut s = state.lock().map_err(|e| e.to_string())?;
         if !s.active {
             return Err("session not active".into());
@@ -218,12 +228,20 @@ pub fn begin_segment<R: Runtime>(
             let n = s.segment_seq.entry(label.clone()).or_insert(0);
             let seg = format!("{}#{}", label, n);
             *n += 1;
+            // P26 ⑤（D4）：同窗口换段回收旧段句柄——⑥ SDK 轮转 / 手动 stop→start
+            // 会在无 hide 事件时重入 begin_segment，不回收则句柄随轮转无界积累
+            // （新常驻态必须有界）。
+            let retired_writer = match s.current.get(&label).cloned() {
+                Some(old) if old != seg => s.take_writer(&old),
+                _ => None,
+            };
             s.current.insert(label.clone(), seg.clone());
-            (seg, s.dir.clone(), Mode::Local)
+            (seg, s.dir.clone(), Mode::Local, retired_writer)
         } else {
-            (String::new(), None, Mode::Remote)
+            (String::new(), None, Mode::Remote, None)
         }
     };
+    drop(retired_writer); // 锁外冲刷（旧段残留缓冲落盘）
     if mode == Mode::Local {
         if let Some(dir) = dir {
             append_lifecycle(
@@ -259,6 +277,172 @@ pub fn append_events(
         if let Some(dir) = dir {
             append_events_file(&dir, &segment_id, &events)?;
         }
+    }
+    Ok(())
+}
+
+// ---- P26 ⑤：raw 批直写（原始字节 IPC，宿主零值树） ----
+
+/// P26 ⑤：廉价残行校验——括号配平（感知字符串与转义），字节级单遍扫描。
+/// 与 observer-storage bundle.rs `json_balanced`（P19 读路径直拼校验）**同构的私有
+/// 副本**：不为校验手段给 storage 加 pub API 逼出 0.4.0 发版（P26 D3 storage 零发版）；
+/// 两处语义如有演进须同步（出处锚：bundle.rs:116-144）。
+fn json_balanced(line: &str) -> bool {
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    for b in line.bytes() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !in_str && depth == 0
+}
+
+/// P26 ⑤：解析 raw 批头行 `{"segmentId":"..."}`（P26 D1：元数据与字节体同行程——
+/// Tauri 2 raw body 下 JS 侧不传命名参数，头行是唯一通道）。每批一次小反序列化，
+/// 事件行不建值树（G1 主刀）。
+fn raw_batch_segment_id(body: &[u8]) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct RawBatchMeta {
+        #[serde(rename = "segmentId")]
+        segment_id: String,
+    }
+    let text =
+        std::str::from_utf8(body).map_err(|_| "raw batch: not valid UTF-8".to_string())?;
+    let meta_line = text
+        .lines()
+        .next()
+        .filter(|l| !l.trim().is_empty())
+        .ok_or_else(|| "raw batch: empty body".to_string())?;
+    let meta: RawBatchMeta =
+        serde_json::from_str(meta_line).map_err(|e| format!("raw batch: bad meta line: {e}"))?;
+    if meta.segment_id.is_empty() {
+        return Err("raw batch: meta missing segmentId".into());
+    }
+    Ok(meta.segment_id)
+}
+
+/// P26 ⑤：事件行校验 + 缓冲直写（跳过头行）。**校验先行于任何写入**（P26 D2）：
+/// 任一行括号不配平 → Err 且一行不落 → JS 回退旧 [`append_events`] 重发同一批
+/// （结构化路径重序列化是安全兜底，写路径零剔行零丢数据——P14「append 链路零过滤」
+/// 红线继承）。返回写入字节数。
+fn write_raw_events(writer: &mut BufWriter<File>, body: &[u8]) -> Result<usize, String> {
+    let text =
+        std::str::from_utf8(body).map_err(|_| "raw batch: not valid UTF-8".to_string())?;
+    let mut checked: Vec<&str> = Vec::with_capacity(64);
+    for line in text.lines().skip(1) {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue; // 尾部换行产生的空行
+        }
+        if !json_balanced(line) {
+            return Err(format!(
+                "raw batch: unbalanced JSON line: {:?}",
+                &line[..line.len().min(48)]
+            ));
+        }
+        checked.push(line);
+    }
+    let mut n = 0usize;
+    for line in &checked {
+        writer.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+        writer.write_all(b"\n").map_err(|e| e.to_string())?;
+        n += line.len() + 1;
+    }
+    Ok(n)
+}
+
+/// P26 ⑤：打开/复用段文件追加句柄（BufWriter 常驻 256KB 写缓冲）。路径拼装与
+/// storage `append_events_file_with` 的 plain 分支同款（P26 D3：插件用既有
+/// `segment_path` 语义自持句柄，storage 零 API 变更零发版）。
+fn open_segment_writer(dir: &Path, segment_id: &str) -> Result<BufWriter<File>, String> {
+    let seg_dir = dir.join("segments");
+    std::fs::create_dir_all(&seg_dir).map_err(|e| e.to_string())?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(seg_dir.join(format!("{segment_id}.jsonl")))
+        .map_err(|e| e.to_string())?;
+    Ok(BufWriter::with_capacity(256 * 1024, f))
+}
+
+/// Local 模式：原始字节直写（P26 ⑤，G1 主刀）。JS 把整批拼成「头行 JSON 元数据 +
+/// 事件行」UTF-8 字节块经 `invoke(cmd, Uint8Array)` 送达（`InvokeBody::Raw`），宿主
+/// 全程不构建 serde 值树——单批分配从「IPC 字符串 + `Vec<Value>` 反序列化树（5-8×
+/// 膨胀）+ writeln 重序列化」降为「单块 raw 缓冲 + 行写缓冲」，治高频分配 churn 的
+/// 堆碎片棘轮。
+///
+/// 锁纪律（P23：持锁不跨 IO/panic）：锁内只做门禁判定与句柄 map 增删；句柄 open/
+/// 写入全在锁外。常驻句柄（D3/D4）：写完回插仅当会话仍活跃——`stop_session` 之后
+/// 到达的迟批随 drop 冲刷落盘（不丢数据）；段停/换段回收点见 session.rs `writers`。
+///
+/// 行校验（D2）：见 [`write_raw_events`]——任一行失败整批 Err，JS 回退旧
+/// [`append_events`]（行为保底，仅性能回退；回退日志在 JS 侧，D5）。旧命令原样保留。
+/// Remote 返回 Err（前端 HttpSink 无 raw 路径，协议零变化）；产物 = 与旧路径同构
+/// JSONL 行流（G3：bundle 契约/console 回放/retention/P19 读/P25 导出零变化）。
+#[tauri::command(async)]
+pub fn append_events_raw(
+    state: State<'_, SessionState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let body: &[u8] = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => &bytes[..],
+        _ => return Err("observer: append_events_raw requires a raw body".into()),
+    };
+    let segment_id = raw_batch_segment_id(body)?;
+
+    // 锁 1：门禁 + 借出既有句柄（None = 该段首批，锁外 open）+ 捕获会话身份
+    //（P26 回归修复 ②：锁 2 回插须比对会话身份，防跨会话写串段——见下）
+    let (dir, taken, session_id) = {
+        let mut s = state.lock().map_err(|e| e.to_string())?;
+        if s.config.mode != Mode::Local {
+            return Err("observer: append_events_raw is Local-mode only".into());
+        }
+        if !s.active {
+            return Err("observer: session not active".into());
+        }
+        let dir = s
+            .dir
+            .clone()
+            .ok_or_else(|| "observer: session dir missing".to_string())?;
+        (dir, s.take_writer(&segment_id), s.id.clone())
+    };
+    let mut writer = match taken {
+        Some(w) => w,
+        None => open_segment_writer(&dir, &segment_id)?,
+    };
+    write_raw_events(&mut writer, body)?;
+    // 锁 2：活跃**且同一会话**且 segmentId 仍为某窗口当前段才回插常驻；否则 writer
+    // 在此 drop = 冲刷（迟到/尾批落盘不丢）。仅查 active 不够：
+    // - stop→start 连发（P22 controller.startSession）横跨批在途窗口时，新会话
+    //   active=true 且 segment_seq 已清零——旧会话 writer 按同名 segmentId（如
+    //   "main#0"）插进新会话 map，后续批追加进旧会话段文件 = 跨会话数据污染
+    //   （P26 回归 ②）；
+    // - hide 尾批（segment:stop 后 rec.stop() 的收尾批）到达时 current 已无该段——
+    //   回插会滞留孤儿句柄，每「hide(尾批非空)→reshow」周期净增 1 条 fd+缓冲
+    //   （P26 回归复核增补）。
+    let mut s = state.lock().map_err(|e| e.to_string())?;
+    if s.active && s.id == session_id && s.current.values().any(|v| v == &segment_id) {
+        s.writers.insert(segment_id, writer);
     }
     Ok(())
 }
@@ -621,5 +805,128 @@ mod tests {
         assert_eq!(back.dir_base, DirBase::ResourceDir);
         // 未知枚举值必须报错，不得静默吞成默认
         assert!(serde_json::from_str::<ObserverConfig>("{\"dirBase\":\"nope\"}").is_err());
+    }
+
+    // ---- P26 ⑤：raw 批直写 + 常驻句柄 ----
+
+    /// 组装 raw 批 body：头行 meta + 事件行。
+    fn raw_body(segment_id: &str, lines: &[&str]) -> Vec<u8> {
+        let mut s = format!("{{\"segmentId\":\"{segment_id}\"}}\n");
+        for l in lines {
+            s.push_str(l);
+            s.push('\n');
+        }
+        s.into_bytes()
+    }
+
+    #[test]
+    fn json_balanced_matches_storage_semantics() {
+        // 与 storage bundle.rs json_balanced 单测同款用例（同构副本须语义一致）
+        assert!(json_balanced(r#"{"a":"{ not a brace","b":1}"#));
+        assert!(json_balanced(r#"{"a":"}","b":[1,2]}"#));
+        assert!(json_balanced(r#"{"a":"esc \" quote {","b":1}"#));
+        assert!(!json_balanced(r#"{"a":{"b":1}"#), "缺右括号");
+        assert!(!json_balanced(r#"{"a":"unterminated}"#), "字符串未闭合");
+        assert!(!json_balanced(r#"{"a":1}}"#), "多余右括号");
+    }
+
+    #[test]
+    fn raw_batch_segment_id_parses_and_rejects() {
+        assert_eq!(
+            raw_batch_segment_id(&raw_body("main#0", &["{}"])).unwrap(),
+            "main#0"
+        );
+        // 空体 / 缺头行 / 坏 JSON / 空 segmentId / 非 UTF-8
+        assert!(raw_batch_segment_id(b"").is_err());
+        assert!(raw_batch_segment_id(b"   \n{}\n").is_err());
+        assert!(raw_batch_segment_id(b"not-json\n{}\n").is_err());
+        assert!(raw_batch_segment_id(b"{\"segmentId\":\"\"}\n{}\n").is_err());
+        assert!(raw_batch_segment_id(&[0xff, 0xfe, b'\n']).is_err());
+    }
+
+    #[test]
+    fn write_raw_events_lines_verbatim_and_persistent_writer() {
+        // 常驻句柄语义（D3/D4）：同一 writer 跨调用追加、逐字节 verbatim（零重序列化）
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut writer = open_segment_writer(dir, "main#0").unwrap();
+
+        let n1 = write_raw_events(
+            &mut writer,
+            &raw_body("main#0", &[r#"{"type":2,"t":1}"#, r#"{"type":3,"t":2}"#]),
+        )
+        .unwrap();
+        let n2 = write_raw_events(&mut writer, &raw_body("main#0", &[r#"{"type":3,"t":3}"#]))
+            .unwrap();
+        drop(writer); // BufWriter drop 冲刷（段停/会话停的回收路径）
+
+        let text = std::fs::read_to_string(dir.join("segments").join("main#0.jsonl")).unwrap();
+        assert_eq!(
+            text,
+            "{\"type\":2,\"t\":1}\n{\"type\":3,\"t\":2}\n{\"type\":3,\"t\":3}\n",
+            "raw 行应逐字节直写（零重序列化）且跨调用累积"
+        );
+        assert_eq!(n1 + n2, text.len());
+    }
+
+    #[test]
+    fn write_raw_events_rejects_whole_batch_on_bad_line() {
+        // D2：任一行不配平 → 整批 Err 且一行不落（写路径零剔行，JS 回退重发）
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut writer = open_segment_writer(dir, "main#1").unwrap();
+
+        let err = write_raw_events(
+            &mut writer,
+            &raw_body("main#1", &[r#"{"type":2,"t":1}"#, r#"{"a":{"b":1}"#]),
+        );
+        assert!(err.is_err());
+        drop(writer);
+        let text = std::fs::read_to_string(dir.join("segments").join("main#1.jsonl")).unwrap();
+        assert_eq!(text, "", "校验失败整批拒绝：一行都不落");
+    }
+
+    #[test]
+    fn write_raw_events_tolerates_blank_trailing_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = open_segment_writer(root.path(), "main#2").unwrap();
+        // 尾部多余换行（空行）跳过不报错
+        write_raw_events(&mut writer, b"{\"segmentId\":\"main#2\"}\n{}\n\n").unwrap();
+        drop(writer);
+        let text =
+            std::fs::read_to_string(root.path().join("segments").join("main#2.jsonl")).unwrap();
+        assert_eq!(text, "{}\n");
+    }
+
+    #[test]
+    fn raw_and_structured_lines_semantically_equal() {
+        // P26 回归 ③（G3 锚点口径收敛）：raw 与结构化路径产物「语义同构」——逐行
+        // parse 后 Value 相等。字节级不保证一致：结构化路径经 serde_json Value 重
+        // 序列化（未启 preserve_order → 键序排序），raw 路径保留 JS 插入序 verbatim；
+        // 消费方全部按行 parse/括号配平，语义等价即足（本测试即 G3 锚点）。
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        // 插入序 ≠ 排序序的事件行（模拟 JS JSON.stringify 产物键序）
+        let raw_line = r#"{"zz":1,"aa":2,"type":3}"#;
+        let mut writer = open_segment_writer(dir, "r#0").unwrap();
+        write_raw_events(&mut writer, &raw_body("r#0", &[raw_line])).unwrap();
+        drop(writer);
+        // 同一事件走结构化路径（serde Value 重序列化）
+        let v: Value = serde_json::from_str(raw_line).unwrap();
+        append_events_file(dir, "r#1", &[v]).unwrap();
+
+        let raw_text =
+            std::fs::read_to_string(dir.join("segments").join("r#0.jsonl")).unwrap();
+        let structured_text =
+            std::fs::read_to_string(dir.join("segments").join("r#1.jsonl")).unwrap();
+        assert_eq!(raw_text.trim_end(), raw_line, "raw 保留 JS 插入序 verbatim");
+        let a: Value = serde_json::from_str(raw_text.trim_end()).unwrap();
+        let b: Value = serde_json::from_str(structured_text.trim_end()).unwrap();
+        assert_eq!(a, b, "两路径产物逐行 parse 后 Value 相等（语义同构）");
+        assert_ne!(
+            raw_text.trim_end(),
+            structured_text.trim_end(),
+            "字节级本就不同（键序），此处钉死已知差异防误当回归"
+        );
     }
 }

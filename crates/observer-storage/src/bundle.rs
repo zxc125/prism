@@ -113,6 +113,10 @@ fn read_segments_dir(dir: &Path) -> Value {
 /// 单靠「首尾是大括号」会漏掉一种截断（进程恰好在某个 `}` 之后被杀）：那类行能通过
 /// 首尾检查，却让整份直拼结果不可解析。逐字节扫一遍比 `serde_json` 全量 parse 便宜
 /// 一个数量级，且不需要解析器就能排除残行。
+///
+/// ⚠ 双向同步义务（P26 终审 T2）：plugins/tauri-plugin-observer/src/commands.rs
+/// 有同构私有副本（写侧 raw 批校验，镜像测试 `json_balanced_matches_storage_semantics`
+/// 钉住当前语义）——本函数语义演进时必须双向同步，否则副本静默漂移。
 fn json_balanced(line: &str) -> bool {
     let mut depth: i32 = 0;
     let mut in_str = false;

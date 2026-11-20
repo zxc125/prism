@@ -41,7 +41,7 @@ fn on_close_requested<R: Runtime>(app: &AppHandle<R>, label: &str, api: &tauri::
     let Some(state) = app.try_state::<SessionState>() else {
         return;
     };
-    let (mode, seg, dir, should_intercept) = {
+    let (mode, seg, dir, should_intercept, retired_writer) = {
         let Ok(mut s) = state.lock() else {
             return;
         };
@@ -58,15 +58,20 @@ fn on_close_requested<R: Runtime>(app: &AppHandle<R>, label: &str, api: &tauri::
             Mode::Local => {
                 // 仅拦截有活跃段的窗口
                 let seg = s.current.remove(label);
+                // P26 ⑤（D4）：段停同步回收该段句柄——hide 后旧段句柄滞留 `writers`
+                // 会随 hide 事件无界积累（违反「新常驻态必须有界」），且残留缓冲
+                // 延持到会话停才落盘（崩溃丢尾 + Windows 文件锁延持整个会话期）。
+                let retired_writer = seg.as_ref().and_then(|sg| s.take_writer(sg));
                 let should = seg.is_some();
-                (Mode::Local, seg, s.dir.clone(), should)
+                (Mode::Local, seg, s.dir.clone(), should, retired_writer)
             }
             Mode::Remote => {
                 // 观测插件：会话活跃时所有子窗口关闭 = 隐藏
-                (Mode::Remote, None, None, true)
+                (Mode::Remote, None, None, true, None)
             }
         }
     };
+    drop(retired_writer); // P26 ⑤：锁外冲刷（残留缓冲落盘）
     if !should_intercept {
         return;
     }

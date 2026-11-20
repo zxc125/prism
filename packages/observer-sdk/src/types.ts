@@ -43,6 +43,14 @@ export interface Sink {
   startSession(meta?: SessionMeta): Promise<string>;
   beginSegment(label?: string): Promise<string>;
   appendEvents(segmentId: string, events: RREvent[]): Promise<void>;
+  /**
+   * P26 ⑤：raw 批直写（可选能力）。body = 头行 JSON 元数据 + 事件行的 UTF-8
+   * 字节块（SegmentRecorder.encodeBatch 组装）。实现此方法时 SegmentRecorder 的
+   * flush 优先走 raw 路径（宿主零 serde 值树——内存棘轮治理 G1），失败由调用方
+   * 回退 appendEvents 重发同一批（行为保底，仅性能回退）。HttpSink 暂不实现
+   * （HTTP 上报链不受 P26 影响）。
+   */
+  appendEventsRaw?(body: Uint8Array): Promise<void>;
   appendLifecycle(ev: LifecycleEvent): Promise<void>;
   endSession(): Promise<void>;
   isRecordingActive(): Promise<boolean>;

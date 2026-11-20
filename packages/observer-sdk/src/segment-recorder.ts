@@ -9,6 +9,19 @@ import type {
   Sink,
 } from "./types";
 
+const batchEncoder = new TextEncoder();
+
+/**
+ * P26 ⑤（D1）：整批拼为「头行 JSON 元数据 + 事件行」UTF-8 字节块。逐事件
+ * JSON.stringify 与旧结构化路径（invoke serde 序列化）产出同构 JSONL 行（G3：
+ * 产物逐行一致）；头行 segmentId 经 JSON.stringify 转义。
+ */
+function encodeBatch(segmentId: string, events: RREvent[]): Uint8Array {
+  const parts: string[] = [`{"segmentId":${JSON.stringify(segmentId)}}`];
+  for (const e of events) parts.push(JSON.stringify(e));
+  return batchEncoder.encode(parts.join("\n") + "\n");
+}
+
 export interface SegmentRecorderOptions {
   sink: Sink;
   /** 段标签，作为 segmentId 前缀：self-obs 用窗口 label，web SDK 用 "web"。 */
@@ -17,6 +30,18 @@ export interface SegmentRecorderOptions {
   /** 录制量控（P14）：档位 + 免录区。缺省 = full 档，与全量录制等价。 */
   recording?: RecordingOptions;
   flushInterval?: number; // 默认 1000ms
+  /**
+   * P26 ⑥：段级轮转旋钮（G2 磁盘侧）——当前段时长超阈（ms）即 stop→start 开新段
+   * （record() 重挂载自带 Meta + FullSnapshot，新段自洽可独立回放；段文件复用
+   * `<label>#<n>` 递增，Rust 零改动）。缺省 undefined = 不轮转（现行为零 diff）。
+   */
+  maxSegmentDurationMs?: number;
+  /**
+   * P26 ⑥：当前段累计写入字节超阈即轮转。缺省 undefined = 不轮转。注意：字节计数
+   * 来自 raw 批 body（Sink 实现 `appendEventsRaw` 时累加）；无 raw 能力的 Sink
+   * （如 HttpSink）字节维恒不触发——时长维（maxSegmentDurationMs）不受影响。
+   */
+  maxSegmentBytes?: number;
 }
 
 /**
@@ -31,6 +56,8 @@ export class SegmentRecorder {
   private stopFn: (() => void) | null = null;
   private stopHooks: (() => void) | null = null;
   private buffer: RREvent[] = [];
+  /** P26 ⑥：当前段累计写入字节数（raw 批 body 长度累加；start/轮转归零）。 */
+  private batchBytes = 0;
   /** 在途 flush（P17 D2）：非 null 表示有一批 appendEvents 未完成，新事件留在 buffer 并入下一批。 */
   private flushing: Promise<void> | null = null;
   private flushTimer: number | null = null;
@@ -65,6 +92,7 @@ export class SegmentRecorder {
     if (this.destroyed) return id;
     this.segmentId = id;
     this.buffer = [];
+    this.batchBytes = 0;
     this.segStart = Date.now();
     const emit = (e: RREvent) => {
       this.buffer.push(e);
@@ -100,7 +128,9 @@ export class SegmentRecorder {
         // flush() 内已记日志
       }
     }
-    await this.flush();
+    // P26 ⑥：尾批发送禁止轮转（allowRotate=false）——正在停段；若 flush 内递归
+    // stop→start，外层收尾的 `this.segmentId = null` 会误杀轮转开出的新段
+    await this.sendBatch(false);
     this.segmentId = null;
   }
 
@@ -134,6 +164,14 @@ export class SegmentRecorder {
   }
 
   async flush(): Promise<void> {
+    await this.sendBatch(true);
+  }
+
+  /**
+   * P26 ⑥：sendBatch(allowRotate)——flush 路径允许轮转；stop() 的尾批禁止
+   * （见 stop() 注释）。
+   */
+  private async sendBatch(allowRotate: boolean): Promise<void> {
     // 串行化（P17 D2）：在途批未完成时早退，buffer 里的新事件并入下一批（调用方
     // 不能把「await flush() 返回」理解为「已送达」——在途时本调用只入队等待）；
     // 因此批次 N+1 的 invoke 发生在批次 N 响应之后，到达序 = 发送序——
@@ -142,19 +180,70 @@ export class SegmentRecorder {
     const events = this.buffer;
     this.buffer = [];
     const segmentId = this.segmentId;
+    const rawBody =
+      typeof this.opts.sink.appendEventsRaw === "function"
+        ? encodeBatch(segmentId, events)
+        : null;
     try {
       // Promise.resolve 包一层：同步抛异常的自定义 Sink 也走 catch（与 P17 前语义一致），
       // 不让定时器路径（void this.flush()）变成 unhandled rejection
-      const pending = Promise.resolve(
-        this.opts.sink.appendEvents(segmentId, events),
-      );
+      const send =
+        rawBody && this.opts.sink.appendEventsRaw
+          ? this.opts.sink.appendEventsRaw(rawBody)
+          : this.opts.sink.appendEvents(segmentId, events);
+      const pending = Promise.resolve(send);
       this.flushing = pending.finally(() => {
         this.flushing = null;
       });
       await this.flushing;
-    } catch (e) {
-      console.error("[recorder] append_events failed", e);
+      this.batchBytes += rawBody?.byteLength ?? 0;
+    } catch (rawErr) {
+      if (!rawBody || typeof this.opts.sink.appendEventsRaw !== "function") {
+        console.error("[recorder] append_events failed", rawErr);
+        return;
+      }
+      // P26 ⑤（D5）：raw 失败回退旧结构化路径重发同一批（行为保底，仅性能回退）。
+      // 回退必须可观测——ACL 漏 allow-append-events-raw / raw 通道异常时唯一症状
+      // 在这里，静默 = 优化失效且无从发现。
+      console.error(
+        "[recorder] append_events_raw failed, falling back",
+        rawErr,
+      );
+      try {
+        await this.opts.sink.appendEvents(segmentId, events);
+        this.batchBytes += rawBody.byteLength;
+      } catch (e) {
+        console.error("[recorder] append_events failed", e);
+      }
     }
+    // P26 ⑥（D6）：轮转检查在批次送达之后——此时在途批已清（finally）、buffer 已空，
+    // stop() 内部的 sendBatch(false) 早退，无重入无死锁。轮转必须显式 await stop()
+    // → start()：裸 start() 靠守卫重开会丢旧段残留 buffer（P26 陷阱 1）；
+    // 会话已停时 beginSegment reject（P26 陷阱 3），捕获记日志防静默停摆。
+    if (allowRotate && this.shouldRotate()) {
+      try {
+        await this.stop();
+        await this.start();
+      } catch (e) {
+        console.error("[recorder] segment rotation failed", e);
+      }
+    }
+  }
+
+  /** P26 ⑥：轮转判定（时长/字节两维，旋钮缺省 undefined = 永不轮转）。 */
+  private shouldRotate(): boolean {
+    if (this.segmentId == null) return false;
+    const { maxSegmentDurationMs, maxSegmentBytes } = this.opts;
+    if (
+      maxSegmentDurationMs != null &&
+      Date.now() - this.segStart >= maxSegmentDurationMs
+    ) {
+      return true;
+    }
+    if (maxSegmentBytes != null && this.batchBytes >= maxSegmentBytes) {
+      return true;
+    }
+    return false;
   }
 
   destroy(): void {

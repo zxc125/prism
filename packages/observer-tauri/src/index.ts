@@ -58,6 +58,20 @@ export interface InitTauriOptions {
   /** 录制量控（P14）：档位 + domBlocks 免录区。缺省 = 全量录制。 */
   recording?: RecordingOptions;
   /**
+   * P26 ⑦：flush 间隔 ms 透传 SegmentRecorder（SDK 既有选项，此前未透传恒为
+   * 缺省 1000ms）。缺省 undefined = 1000ms 现行为。
+   */
+  flushIntervalMs?: number;
+  /**
+   * P26 ⑥：段级轮转——当前段时长（ms）/累计字节超阈即 stop→start 开新段
+   * （新段自带全量快照可独立回放；段文件复用 `<label>#<n>` 递增）。与手动档
+   * （gating:"manual"）并用时依赖既有 rec.active 幂等守卫。缺省 undefined =
+   * 不轮转（现行为零 diff）。轮转会加密段首快照流量（≈1.6MB/份），阈值过小有
+   * 体积反弹，慎重调低。
+   */
+  maxSegmentDurationMs?: number;
+  maxSegmentBytes?: number;
+  /**
    * 段门控（P17 手动档）。`"manual"`：`recording-session{active}` 广播与挂载兜底
    * 不再自动开段（只置会话态/绑 sessionId），段边界由宿主经 controller 的
    * `startSegment`/`stopSegment`/`signal` 驱动（交互/判闲/异常兜底策略全在宿主）；
@@ -215,6 +229,10 @@ export async function initTauri(opts: InitTauriOptions): Promise<TauriController
     label,
     signals: opts.signals,
     recording: opts.recording,
+    // P26 ⑦⑥：flush 间隔与段轮转旋钮透传（缺省 undefined = 现行为零 diff）
+    flushInterval: opts.flushIntervalMs,
+    maxSegmentDurationMs: opts.maxSegmentDurationMs,
+    maxSegmentBytes: opts.maxSegmentBytes,
   });
 
   let currentSegmentId: string | null = null;

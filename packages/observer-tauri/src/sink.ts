@@ -27,6 +27,20 @@ export class TauriSink implements Sink {
   async appendEvents(segmentId: string, events: RREvent[]): Promise<void> {
     await invoke("plugin:observer|append_events", { segmentId, events });
   }
+  /**
+   * P26 ⑤：raw 批直写。Uint8Array invoke args = raw body（@tauri-apps/api
+   * `InvokeArgs` 含 `Uint8Array` → `InvokeBody::Raw`），宿主零 serde 值树
+   * （内存棘轮治理 G1）；失败由 SegmentRecorder 回退 appendEvents 重发同一批（D5，
+   * 回退日志在 SDK 侧）。需插件 ≥0.8.0（含 `allow-append-events-raw` ACL）——
+   * 旧插件上本方法 invoke 被拒，回退路径兜底。
+   *
+   * ⚠ 调用契约（P26 终审 T4）：本方法**必须**经理 SegmentRecorder 的 flush 串行链
+   * 调用（同段至多一个在途批，保序依据）。绕过直调（同段并发两批）会破坏段内事件
+   * 顺序且绕开回退语义——插件 Rust 侧无单写者强制。
+   */
+  async appendEventsRaw(body: Uint8Array): Promise<void> {
+    await invoke("plugin:observer|append_events_raw", body);
+  }
   async appendLifecycle(_ev: LifecycleEvent): Promise<void> {
     // Local 模式窗口生命周期由 Rust on_window_event 直接落 windows.jsonl，前端不上报
   }

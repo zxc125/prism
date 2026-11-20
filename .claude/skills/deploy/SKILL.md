@@ -54,6 +54,8 @@ Windows 本机用 WSL Ubuntu 编 Linux 二进制。以下已装好，**重置 WS
 3. **build-essential**：WSL 裸系统没有 `cc`，serde 等编译需要；`wsl -u root apt-get install -y build-essential`（root 免密）
 4. **公共 DNS**：WSL 默认走 Windows 网关 DNS（172.x），解析不了国内 CDN 域名；`wsl -u root` 写 `/etc/resolv.conf` 为 `223.5.5.5` + `119.29.29.29`
 5. **cargo 走 rsproxy-sparse**：`~/.cargo/config.toml` 里 `replace-with = "rsproxy-sparse"` → `sparse+https://rsproxy.cn/index/`
+6. **musl-tools + 符号链接**（P25 /fix 起 server 含 zstd-sys C 代码，纯 Rust 时代不需要）：`wsl -u root apt-get install -y musl-tools` + 两个软链（cc-rs 找的名字 Ubuntu 包不带）：
+   `ln -sf /usr/bin/musl-gcc /usr/local/bin/x86_64-linux-musl-gcc` / `ln -sf /usr/bin/ar /usr/local/bin/x86_64-linux-musl-ar`（见踩坑 #9）
 
 ## 踩坑记录（遇到同类问题先查这里）
 
@@ -65,6 +67,7 @@ Windows 本机用 WSL Ubuntu 编 Linux 二进制。以下已装好，**重置 WS
 6. **cp -r 拷 crate 进已有构建目录会嵌套** —— `cp -r src ~/prism-build/` 在目标已存在时把目录拷进去变 `observer-server/observer-server`，且 `rm -rf` 整目录会丢 target 缓存。deploy-console.sh 已按「只拷 src + Cargo.toml、保 target」写好，别改回整目录拷贝。
 7. **Windows 写的 shell 脚本进 Linux 要去 CRLF** —— install.sh 打包前 `sed -i "s/\r$//"`（deploy-console.sh 已含）。
 8. **observer-server 的 --web-dir 不存在时静默跳过静态托管** —— API 正常但浏览器白屏；先查路径。
+9. **zstd-sys 进 server 构建后 musl 要 C 编译器**（P25 /fix db9a76a 起）—— 报 `cc-rs: failed to find tool "x86_64-linux-musl-gcc"` = 没装 musl-tools / 没建软链（见环境清单 #6）。另：WSL 构建步 `cargo build | tail` 会吃掉 cargo 退出码，编译挂了照样打旧二进制的包——脚本已加 pipefail 修掉，别删。
 
 ## 排障表
 

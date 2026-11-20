@@ -16,14 +16,15 @@ echo ">> 1/3 前端构建（pnpm build）"
 pnpm build
 
 echo ">> 2/3 WSL musl 二进制（增量编译，只拷源码保 target 缓存）"
-wsl -e bash -c '. $HOME/.cargo/env
+# 编译失败必须中止：pipefail + PIPESTATUS 防 tail 吃掉 cargo 退出码（否则会打出旧二进制的包）
+wsl -e bash -c 'set -o pipefail; . $HOME/.cargo/env
 for c in observer-server observer-storage; do
   mkdir -p ~/prism-build/$c
   cp -r /mnt/d/demo/rrweb-demo/crates/$c/src ~/prism-build/$c/
   cp /mnt/d/demo/rrweb-demo/crates/$c/Cargo.toml ~/prism-build/$c/
 done
 cd ~/prism-build/observer-server
-cargo build --release --target x86_64-unknown-linux-musl 2>&1 | tail -3'
+cargo build --release --target x86_64-unknown-linux-musl 2>&1 | tail -5'
 
 echo ">> 3/3 打包 prism-deploy.tar.gz"
 wsl -e bash -c 'mkdir -p ~/prism-pack && cd ~/prism-pack && rm -rf dist

@@ -21,6 +21,9 @@ serde_json = "1"
 tiny_http = "0.12"
 # P9：响应体 gzip（Content-Encoding），大 bundle 传输压缩
 flate2 = "1"
+# P25 /fix D12 浏览器腿：/sessions/import 接收 .json.zst 原始字节，按 magic 嗅探解压；
+# 版本与插件/src-tauri 一致（0.13），共享构建
+zstd = "0.13"
 
 [dev-dependencies]
 tempfile = "3"

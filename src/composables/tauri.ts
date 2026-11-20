@@ -31,16 +31,27 @@ export async function openRoute(route: string, opts: { newTab?: boolean } = {}):
   }
 }
 
-/** 一个已选取的 bundle 文件：Tauri 给 { path }（Rust 侧读），浏览器给 { content }。 */
+/** 一个已选取的 bundle 文件：Tauri 给 { path }（Rust 侧读），浏览器给 { content }；
+ *  `.zst`（两种环境均可选/拖时）浏览器侧给 { bytes } 原始字节（P25 /fix D12——解压在
+ *  server 侧按 magic 嗅探，前端只搬运字节；Tauri 桌面仍走 { path } 由 Rust 按后缀解压）。 */
 export type PickedBundle =
   | { path: string; name: string }
-  | { content: string; name: string };
+  | { content: string; name: string }
+  | { bytes: ArrayBuffer; name: string };
 
 function nameOfPath(p: string): string {
   return p.split(/[\\/]/).pop() ?? p;
 }
 
 function readTextFile(file: File): Promise<PickedBundle | null> {
+  // .zst 必须按二进制读——readAsText 会把压缩字节毁成乱码（修复前浏览器腿 400 的根因）。
+  // 字节原样交 server 嗅探解压（P25 /fix D12），前端不做解压（DecompressionStream 老浏览器没有）。
+  if (file.name.toLowerCase().endsWith(".zst")) {
+    return file
+      .arrayBuffer()
+      .then((bytes) => ({ bytes, name: file.name }))
+      .catch(() => null);
+  }
   return new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = () =>
@@ -53,7 +64,8 @@ function readTextFile(file: File): Promise<PickedBundle | null> {
 /**
  * 选 bundle 文件并返回内容（P24：多选扩展；缺省单选，行为与历史一致）。
  * - Tauri：plugin-dialog 原生选择器，返回 { path } 给 Backend.importBundlePath（Rust 侧读）。
- * - 浏览器：`<input type="file">` + FileReader，返回 { content }。
+ * - 浏览器：`<input type="file">` + FileReader / arrayBuffer，返回 { content }（.json）
+ *   或 { bytes }（.zst 原始字节）。
  * 全部取消 / 读取失败时返回 null（多选下任意一个成功即返回成功集）。
  */
 export async function pickBundleFiles(multiple = false): Promise<PickedBundle[] | null> {
@@ -73,7 +85,7 @@ export async function pickBundleFiles(multiple = false): Promise<PickedBundle[] 
     const input = document.createElement("input");
     input.type = "file";
     input.multiple = multiple;
-    input.accept = ".json,application/json";
+    input.accept = ".json,.zst,application/json";
     input.onchange = async () => {
       const files = Array.from(input.files ?? []);
       if (!files.length) return resolve(null);
@@ -89,9 +101,7 @@ export async function pickBundleFiles(multiple = false): Promise<PickedBundle[] 
 /**
  * 选一个 bundle 文件并返回内容（单选兼容入口，见 pickBundleFiles）。
  */
-export async function pickBundleFile(): Promise<
-  { path: string; name: string } | { content: string; name: string } | null
-> {
+export async function pickBundleFile(): Promise<PickedBundle | null> {
   const items = await pickBundleFiles(false);
   return items?.[0] ?? null;
 }
@@ -101,8 +111,9 @@ export async function pickBundleFile(): Promise<
  * - Tauri：webview `dragDropEnabled`（默认开）会拦截 HTML5 drop 事件，必须走
  *   `onDragDropEvent`（返回真实文件系统 path）；
  * - 浏览器：HTML5 drag 事件 + FileReader 读 content。
- * JSON 以外的文件被忽略（桌面模式额外放行 `.zst`，P25 D12 兑现——Rust 侧按后缀
- * zstd 解压；浏览器模式无解压能力仍只认 `.json`）。返回取消监听函数。
+ * JSON 以外的文件被忽略，`.zst` 放行（P25 D12）：桌面给 { path }（Rust 侧按后缀
+ * zstd 解压）；浏览器给 { bytes } 原始字节透传，解压在 server 侧按 magic 嗅探。
+ * 返回取消监听函数。
  */
 export async function onBundleFileDrop(handlers: {
   onHoverChange: (hovering: boolean) => void;
@@ -152,7 +163,7 @@ export async function onBundleFileDrop(handlers: {
     depth = 0;
     handlers.onHoverChange(false);
     const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
-      isJson(f.name),
+      isBundleFile(f.name),
     );
     if (!files.length) return;
     const items = (await Promise.all(files.map(readTextFile))).filter(

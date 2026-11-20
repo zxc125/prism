@@ -123,6 +123,9 @@ export interface Backend {
   importBundleContent(content: string): Promise<string>;
   /** 从本地文件路径导入（Rust 侧读文件，避免大 JSON 过 IPC）。返回新 session id。 */
   importBundlePath(path: string): Promise<string>;
+  /** 导入 .json.zst 的原始字节（P25 /fix D12 浏览器腿）：透传给 server 按 zstd magic
+   *  嗅探解压。仅 HttpBackend 实现——浏览器路径专用；桌面模式 .zst 走 importBundlePath。 */
+  importBundleBytes(bytes: ArrayBuffer): Promise<string>;
   deleteSession(id: string): Promise<void>;
   /** P10：tenant 上下文 + 配额余量（顶栏 / /tenants 用）。 */
   whoami(): Promise<Whoami>;
@@ -166,6 +169,10 @@ export class TauriBackend implements Backend {
   }
   async importBundlePath(path: string) {
     return invoke<string>("import_session_path", { path });
+  }
+  async importBundleBytes(): Promise<string> {
+    // 浏览器路径专用：桌面 .zst 走 importBundlePath（Rust 侧按后缀解压）。
+    throw new Error("字节透传仅浏览器模式使用，桌面模式请用 importBundlePath");
   }
   async deleteSession(id: string) {
     await invoke("delete_session", { id });
@@ -228,11 +235,20 @@ export class HttpBackend implements Backend {
   async importBundlePath(path: string) {
     // Tauri 桌面：用 Rust 命令读文件内容再上传云端（避免大 JSON 过 IPC）。
     // 浏览器模式不应走到这里（pickBundleFile 已直接返回 content，调 importBundleContent）。
+    // 注意 .zst 走不了这条腿：read_text_file 是文本读，二进制会毁——.zst 路径在桌面
+    // 模式由 import_session_path 本地解压；桌面+HTTP 后端组合导入 .zst 会在此报
+    // UTF-8 读错误（记档的已知边界，P25 修复记录）。
     if (!isTauri()) {
       throw new Error("浏览器模式请用 importBundleContent");
     }
     const content = await invoke<string>("read_text_file", { path });
     return this.importBundleContent(content);
+  }
+  async importBundleBytes(bytes: ArrayBuffer) {
+    // .json.zst 原始字节透传（P25 /fix D12）：server 侧按 zstd magic 嗅探解压。
+    return (
+      await this.request<{ sessionId: string }>("POST", "/sessions/import", bytes)
+    ).sessionId;
   }
   async deleteSession(id: string) {
     await this.del(`/sessions/${enc(id)}`);
@@ -248,13 +264,23 @@ export class HttpBackend implements Backend {
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const raw = body instanceof ArrayBuffer;
     const res = await fetch(`${this.endpoint}${path}`, {
       method,
+      // ArrayBuffer（.zst 字节透传）不带 Content-Type：字节不是 JSON，如实裸传；
+      // 预检由 Authorization 触发（白名单既有），不新增媒体类型
       headers: {
-        "Content-Type": "application/json",
+        ...(raw ? {} : { "Content-Type": "application/json" }),
         ...this.headers(),
       },
-      body: body !== undefined ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+      body:
+        body !== undefined
+          ? typeof body === "string"
+            ? body
+            : raw
+              ? body
+              : JSON.stringify(body)
+          : undefined,
     });
     if (!res.ok) {
       let msg = `${method} ${path} failed: ${res.status}`;
@@ -375,6 +401,7 @@ class UnconfiguredBackend implements Backend {
   exportSession() { return this.boom(); }
   importBundleContent() { return this.boom(); }
   importBundlePath() { return this.boom(); }
+  importBundleBytes() { return this.boom(); }
   deleteSession() { return this.boom(); }
   async whoami(): Promise<Whoami> { return { multiTenant: false }; }
 }

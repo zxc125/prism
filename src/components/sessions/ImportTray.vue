@@ -1,7 +1,8 @@
 <script lang="ts">
 /**
  * 单个导入文件的状态机行（供 SessionList 组织队列）。
- * 携带 PickedBundle 判别联合：Tauri 走 { path }（Rust 读），浏览器走 { content }。
+ * 携带 PickedBundle 判别联合：Tauri 走 { path }（Rust 读），浏览器 .json 走 { content }，
+ * .zst 走 { bytes } 原始字节（server 侧嗅探解压，P25 /fix D12）。
  */
 export type ImportJob = {
   /** 渲染 key（文件名可能重复）。 */
@@ -12,7 +13,7 @@ export type ImportJob = {
   remoteId?: string;
   /** 失败时错误文案。 */
   error?: string;
-} & ({ path: string } | { content: string });
+} & ({ path: string } | { content: string } | { bytes: ArrayBuffer });
 
 export default {};
 </script>

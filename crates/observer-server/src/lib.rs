@@ -257,15 +257,20 @@ fn request_is_gzip(req: &Request) -> bool {
 /// 读请求体为 JSON Value，同时返回字节长度（供配额估算）。
 ///
 /// P24：支持 `Content-Encoding: gzip` 请求体（bundle 上传压缩传输）——解压后再解析，
-/// 无该头时行为与历史版本逐字节一致。配额估算长度 = 解压后逻辑字节数（与未压缩
-/// 请求口径一致）；gzip 损坏 / 非 UTF-8 / 空体均返回 Null 且长度记 0（与历史
-/// read_to_string 失败口径一致——请求将以 400 拒绝，不参与配额估算）。
+/// 无该头时行为与历史版本逐字节一致。P25 /fix D12 浏览器腿：无 CE 头时按 zstd magic
+/// 嗅探（console 浏览器导入 .json.zst 原始字节透传）；JSON 顶层只会是 `{`/`[`，
+/// 与 magic 首字节 `0x28`（`(`）不可能重叠，嗅探零误判。配额估算长度 = 解压后逻辑
+/// 字节数（与未压缩请求口径一致）；gzip/zstd 损坏、非 UTF-8、空体均返回 Null 且
+/// 长度记 0（与历史 read_to_string 失败口径一致——请求将以 400 拒绝，不参与配额估算）。
 fn read_body(req: &mut Request) -> (serde_json::Value, usize) {
     let content_gzip = request_is_gzip(req);
     decode_body(req.as_reader(), content_gzip)
 }
 
-/// 字节层解码（与 tiny_http 解耦，便于直测二进制 gzip body）。
+/// zstd 帧头 magic（RFC 8878 §3.1.1）。
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// 字节层解码（与 tiny_http 解耦，便于直测二进制 gzip/zstd body）。
 fn decode_body(reader: &mut dyn Read, content_gzip: bool) -> (serde_json::Value, usize) {
     let mut raw = Vec::new();
     if reader.read_to_end(&mut raw).is_err() {
@@ -277,6 +282,13 @@ fn decode_body(reader: &mut dyn Read, content_gzip: bool) -> (serde_json::Value,
             return (serde_json::Value::Null, 0);
         }
         out
+    } else if raw.starts_with(&ZSTD_MAGIC) {
+        // P25 /fix D12：.json.zst 原始字节——按 magic 嗅探解压（无需客户端声明头）。
+        // 解压上限沿用 gzip 先例（不设上限）：LAN 自托管 + token 鉴权，与既有口径一致。
+        match zstd::decode_all(&raw[..]) {
+            Ok(out) => out,
+            Err(_) => return (serde_json::Value::Null, 0),
+        }
     } else {
         raw
     };
@@ -717,6 +729,60 @@ mod tests {
         });
         let mut cur = std::io::Cursor::new(gzipped(bundle.to_string().as_bytes()));
         let (body, _) = decode_body(&mut cur, true);
+        let (st, out) =
+            handle_read_route(dir.path(), "POST", "/sessions/import", body, None).unwrap();
+        assert_eq!(st, 200);
+        let sid = serde_json::from_str::<serde_json::Value>(&out.expect("body"))
+            .unwrap()["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_string();
+        let listed = observer_storage::list_sessions(dir.path());
+        assert!(listed.iter().any(|s| s["id"].as_str() == Some(sid.as_str())));
+    }
+
+    // ---- P25 /fix D12 浏览器腿：.json.zst 原始字节透传 + magic 嗅探解压 ----
+
+    fn zst_compress(data: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(data, 3).unwrap()
+    }
+
+    /// zstd 压缩 body（无 CE 头）：按 magic 嗅探解压，长度口径 = 解压后字节数（与 gzip 一致）。
+    #[test]
+    fn read_body_decodes_zstd_sniffed_body() {
+        let payload = r#"{"format":"prism-session","version":1}"#;
+        let mut cur = std::io::Cursor::new(zst_compress(payload.as_bytes()));
+        let (v, len) = decode_body(&mut cur, false);
+        assert_eq!(v["format"], "prism-session");
+        assert_eq!(v["version"], 1);
+        assert_eq!(len, payload.len());
+    }
+
+    /// magic 命中但流损坏：Null + 0（与 gzip 损坏口径一致，400 路径接管不 panic）。
+    #[test]
+    fn read_body_corrupt_zstd_returns_null() {
+        let mut bad = ZSTD_MAGIC.to_vec();
+        bad.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let mut cur = std::io::Cursor::new(bad);
+        let (v, len) = decode_body(&mut cur, false);
+        assert!(v.is_null());
+        assert_eq!(len, 0);
+    }
+
+    /// zstd 压缩 bundle 的导入 roundtrip：decode_body 解压 -> import 落盘（浏览器腿闭环）。
+    #[test]
+    fn zstd_bundle_import_roundtrip() {
+        let dir = tempdir().unwrap();
+        let bundle = serde_json::json!({
+            "format": "prism-session",
+            "version": 1,
+            "session": { "id": "101", "startedAt": 1 },
+            "windows": [],
+            "segments": { "main#1": [] },
+            "annotations": []
+        });
+        let mut cur = std::io::Cursor::new(zst_compress(bundle.to_string().as_bytes()));
+        let (body, _) = decode_body(&mut cur, false);
         let (st, out) =
             handle_read_route(dir.path(), "POST", "/sessions/import", body, None).unwrap();
         assert_eq!(st, 200);

@@ -268,11 +268,14 @@ async function runImportQueue() {
       if (!job) break;
       job.status = "busy";
       try {
-        // 数据面复用既有命令：Tauri 拖放/对话框给 { path }（Rust 读），浏览器给 { content }
+        // 数据面复用既有命令：Tauri 拖放/对话框给 { path }（Rust 读），浏览器 .json 给
+        // { content }，.zst 给 { bytes } 原始字节（server 侧嗅探解压，P25 /fix D12）
         const newId =
           "path" in job
             ? await getBackend().importBundlePath(job.path)
-            : await getBackend().importBundleContent(job.content);
+            : "bytes" in job
+              ? await getBackend().importBundleBytes(job.bytes)
+              : await getBackend().importBundleContent(job.content);
         job.remoteId = newId;
         job.status = "ok";
         importedAny = true;

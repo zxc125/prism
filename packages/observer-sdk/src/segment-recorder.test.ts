@@ -328,9 +328,9 @@ describe("SegmentRecorder 段轮转（P26 ⑥）", () => {
     expect(headerOf(appendEventsRaw.mock.calls[0][0])).toBe(
       '{"segmentId":"main#0"}',
     );
+    // 残留事件应作为旧段尾批发出，不得丢弃
     expect(headerOf(appendEventsRaw.mock.calls[1][0])).toBe(
       '{"segmentId":"main#0"}',
-      "残留事件应作为旧段尾批发出，不得丢弃",
     );
     expect(beginSegment).toHaveBeenCalledTimes(2);
     expect(rec.active).toBe(true);

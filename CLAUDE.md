@@ -20,11 +20,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 本项目正从「自录 + 回放工具」演进为**本地优先的前端观测平台**（支持 web / tauri 外部观测，闭环到「回放 + 诊断 + 导出/标注/分享」）。架构与阶段规划见 [docs/架构/](docs/架构/) 与 [docs/阶段路径/](docs/阶段路径/)。
 
-四条锁定决策：
+五条锁定决策：
 1. **本地优先** - Tauri App 当分析台（console），零云依赖，不建云后端 RUM。自托管私有云为 opt-in 拓扑（用户 own 数据，非 SaaS RUM），见 [P8](docs/阶段路径/P8-云端server抽取.md)。
 2. **观测外部** - Web SDK（npm，单 tab）+ `tauri-plugin-observer`（多窗口对齐）：默认 HTTP sink -> console 本地 server；Tauri 侧可 opt-in 本地落盘（Local 模式泛化给外部应用，bundle 导出闭环回 console，见 [P16](docs/阶段路径/P16-外部应用本地落盘.md)）。
 3. **闭环到回放+诊断** - 不做告警/生产 RUM；诊断 = 回放带 error/console/network 上下文 + 导出/标注/分享。
 4. **交错事件模型** - error/console/network 以 rrweb plugin 事件（`type:6`）交错进同一条事件流，与 DOM 共享时间轴。
+5. **fork 时刻跟踪上游** - prism 若为削峰（P27）fork rrweb（`@prism-obs/rrweb`），必须建立持续的上游跟踪机制而非一次性 fork：每月一次 diff 四个热区（`processMutations`/`emit`/freeze 族/`record` stop 闭包），triage 三档——逐字未变→记账不动 / 小改→评估重放成本 / 结构性重写（如 2.2.0 删除 `DoubleLinkedList`/`pushAdd` 改新算法，实测先例）→触发 re-anchor 决策点。安全红线：上游 CVE 修复无法 backport 时立即 re-anchor。上游发布节奏实测 ~2.7 版/月（2026-09~12 八个版本），热区重写可能发生，fork diff 重放预算按「2.1.x 线内=重放、跨 minor=重移植」计。
 
 阶段路径：P1 分析端页面改造 -> P2 诊断信号采集 -> P3 sink 抽象 -> P4 Web SDK -> P5 Tauri Plugin -> P6 导出/标注/分享 -> P7 离线采集与 bundle 契约 -> P8 云端 server 抽取 -> P9 多租户与运营加固 -> P10 console 2.0 重设计 + 浏览器化 -> P11 官网与品牌 -> P12 官网 i18n -> P13 官网文档站 -> P14 录制事件量控 -> P15 手册小白化 -> P16 外部应用本地落盘 -> P17 段控制上收与性能加固 -> P18 导出to-file变体 -> P19 大文件回放性能 -> P20 外部落盘根自定义 -> P21 会话列表表格化与视觉统一 -> P22 会话用户归属与会话级启停 -> P23 落盘保留期自动清理 -> P24 一键打包上传 -> P25 导出流式化与压缩交付 -> P26 录制链路内存治理。各阶段实现细节见 [docs/阶段路径/](docs/阶段路径/)，架构方案见 [docs/架构/](docs/架构/)，品牌见 [docs/品牌/](docs/品牌/)。
 
@@ -106,10 +107,10 @@ recordings/<sessionId>/
 ### 记忆与决策存放约定
 
 - **项目事实/决策/状态**（i18n 决策、命名决策、阶段产出）进仓库，不进本地 memory：
-  - 高频必知 + 锁定决策 → 本文件「四条锁定决策」段或上方进度表。
+  - 高频必知 + 锁定决策 → 本文件「五条锁定决策」段或上方进度表。
   - 阶段实现细节 → `docs/阶段路径/P*n.md`；架构方案 → `docs/架构/`；品牌 → `docs/品牌/`；决策日志 → `docs/决策/`。
 - **个人偏好/机器相关/未定草稿** → 本地 `~/.claude/.../memory/` 或 `.claude.local.md`（均 gitignored，不跨机）。
-- 遇到决策类问题，先查本文件「四条锁定决策」+ `docs/决策/`，再动手。
+- 遇到决策类问题，先查本文件「五条锁定决策」+ `docs/决策/`，再动手。
 
 ### 开发流程 harness
 

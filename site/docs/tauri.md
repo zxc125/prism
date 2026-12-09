@@ -2,7 +2,7 @@
 
 `tauri-plugin-observer`（Rust）+ `@prism-obs/observer-tauri`（JS）—— 给 Tauri 2 桌面应用装上**多窗口**录制协调，经 HTTP 上报到 console。
 
-> **适用版本**：`@prism-obs/observer-tauri` **0.9.x**（依赖 `@prism-obs/observer-sdk` 0.6.x）/ `tauri-plugin-observer` **0.8.x**。
+> **适用版本**：`@prism-obs/observer-tauri` **0.10.x**（依赖 `@prism-obs/observer-sdk` 0.7.x）/ `tauri-plugin-observer` **0.8.x**。
 
 **本页你将完成**：Rust 侧装插件 → JS 侧每个窗口调 `initTauri()` → capabilities 授权 → 多窗口跑通。前置：一个能跑的 Tauri 2 应用；console 已按 [快速开始](./quickstart) 跑通。
 

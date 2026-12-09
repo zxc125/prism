@@ -2,7 +2,7 @@
 
 `@prism-obs/observer-sdk` —— 嵌入任意 Web 应用，录制 DOM + 诊断信号，上报到 console。
 
-> **适用版本**：`@prism-obs/observer-sdk` **0.6.x**。API 有变更时本页会同步更新并改此标注。
+> **适用版本**：`@prism-obs/observer-sdk` **0.7.x**。API 有变更时本页会同步更新并改此标注。
 
 **本页你将完成**：安装 SDK → 最小接入跑通 → 按需配置录制量控 / 离线采集 / 脱敏。前置：已按 [快速开始](./quickstart) 跑通 console。
 

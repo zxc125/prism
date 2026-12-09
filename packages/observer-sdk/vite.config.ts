@@ -2,7 +2,7 @@ import { defineConfig } from "vite";
 import { resolve } from "node:path";
 import dts from "vite-plugin-dts";
 
-// 库模式构建：产物 ESM + d.ts + sourcemap，rrweb 作为 peer 依赖外部化（由消费方提供）。
+// 库模式构建：产物 ESM + d.ts + sourcemap，@prism-obs/rrweb（P27 fork，dependencies 精确钉版）外部化（v3 §3.2 S6）。
 // 发布到 npm 的包入口指向 dist（见 package.json exports）；monorepo 内部 dev 走根
 // vite.config.ts 的 alias 直连 src 源码（热更新），两条路径互不干扰。
 export default defineConfig({
@@ -18,7 +18,7 @@ export default defineConfig({
     },
     sourcemap: true,
     rollupOptions: {
-      external: ["rrweb"],
+      external: ["@prism-obs/rrweb"],
     },
   },
 });

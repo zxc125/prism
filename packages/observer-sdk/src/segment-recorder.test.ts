@@ -4,7 +4,7 @@ import type { RREvent, Sink } from "./types";
 
 // rrweb 桩：node 环境无 document，且单测聚焦 SegmentRecorder 自身的
 // 缓冲/串行/信号逻辑，不关心 rrweb 产出的事件。record 返回 stop 函数。
-vi.mock("rrweb", () => ({ record: () => () => {} }));
+vi.mock("@prism-obs/rrweb", () => ({ record: () => () => {} }));
 
 type Batch = { segmentId: string; events: RREvent[] };
 

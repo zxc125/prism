@@ -1,4 +1,8 @@
-import type { RecordProfile, RecordingOptions } from "./types";
+import type {
+  MutationSliceOptions,
+  RecordProfile,
+  RecordingOptions,
+} from "./types";
 
 /**
  * rrweb record() 量控子集：本 SDK 实际会设置的键。
@@ -22,6 +26,12 @@ export interface RecordTuning {
   slimDOMOptions?: true | "all";
   /** 逗号分隔 CSS selector：命中元素子树的 DOM 变更不进事件流，回放显示占位。 */
   blockSelector?: string;
+  /**
+   * 主线程削峰切片（P27）：fork record() 的 asyncMutationProcessing 键。
+   * 由 resolveRecordOptions 从宿主 mutationSlice 组装（D8/D9）——不直接由宿主
+   * 传入本键（宿主面走 RecordingOptions.mutationSlice）。
+   */
+  asyncMutationProcessing?: MutationSliceOptions;
 }
 
 /**
@@ -55,12 +65,24 @@ const PRESETS: Record<Exclude<RecordProfile, "full">, RecordTuning> = {
   },
 };
 
-/** 组装 rrweb record 量控参数：未配置或 full 档返回 {}（零 diff）；domBlocks → blockSelector（D4）。 */
+/**
+ * 组装 rrweb record 量控参数：未配置或 full 档返回基础 tuning；domBlocks →
+ * blockSelector（D4）；mutationSlice → asyncMutationProcessing（P27 D8/D9）。
+ *
+ * P27 切片缺省语义（v3 §5）：宿主未配 mutationSlice 时 sdk 注入
+ * { enabled: true }（升级即削峰）；显式 { enabled: false } 完全省略键 =
+ * fork 原路径逐字（H6 A/B 归因 false 腿 + T7 零 diff 锚点）；宿主显式参数
+ * 在 enabled:true 基础上 spread（恒生效，full 档也生效——D9）。
+ */
 export function resolveRecordOptions(recording?: RecordingOptions): RecordTuning {
   const profile = recording?.profile ?? "full";
   const tuning: RecordTuning = profile === "full" ? {} : { ...PRESETS[profile] };
   if (recording?.domBlocks?.length) {
     tuning.blockSelector = recording.domBlocks.join(",");
+  }
+  const slice = recording?.mutationSlice;
+  if (slice?.enabled !== false) {
+    tuning.asyncMutationProcessing = { enabled: true, ...slice };
   }
   return tuning;
 }

@@ -56,13 +56,35 @@ export interface Sink {
   isRecordingActive(): Promise<boolean>;
 }
 
-export type SignalPlugin = "error" | "console" | "network";
+export type SignalPlugin = "error" | "console" | "network" | "scheduling";
 
 /** 诊断信号开关：默认全开；外部 SDK 可按需只开部分。 */
 export type SignalSet = "all" | Partial<Record<SignalPlugin, boolean>>;
 
 /** 录制档位（P14）：full=全量（默认，与旧版零差异）；balanced=高频通道收紧；minimal=仅关键交互。 */
 export type RecordProfile = "full" | "balanced" | "minimal";
+
+/**
+ * 主线程削峰切片配置（P27 D8）：宿主入参键，经 resolveRecordOptions 映射为
+ * fork record() 的 asyncMutationProcessing 键（v3 §5 参数表）。
+ * 刻意用结构化局部类型（与 RecordTuning 同一策略），不 re-export fork 类型面。
+ */
+export interface MutationSliceOptions {
+  /** 总开关 / 回滚（H6 A/B 归因翻转此键）。缺省 true（sdk 注入层缺省开）。 */
+  enabled?: boolean;
+  /** L0 基础 tick 预算 ms（fork 缺省 8）。 */
+  budgetMs?: number;
+  /** 爬梯硬顶 ms（fork 缺省 48）。 */
+  maxTickMs?: number;
+  /** 让渡原语：auto = scheduler.yield → MessageChannel → setTimeout(0)。 */
+  yieldMode?: "auto" | "scheduler-yield" | "message-channel" | "set-timeout";
+  /** 次闸：入队记录数阈值（fork 缺省 50000）。 */
+  maxPendingRecords?: number;
+  /** 主闸：队首滞龄 ms 阈值（fork 缺省 3000）。 */
+  maxQueueDelayMs?: number;
+  /** stop 排空预算 ms（fork 缺省 50）。 */
+  drainBudgetMs?: number;
+}
 
 /**
  * 录制量控配置（P14）：解决高频页面（行情推送 → 密集 DOM mutation）下录制开销与无效数据。
@@ -72,6 +94,12 @@ export interface RecordingOptions {
   profile?: RecordProfile;
   /** 免录区域：CSS selector 列表，命中元素及其子树的 DOM 变更不进事件流（rrweb blockSelector），回放显示占位。 */
   domBlocks?: string[];
+  /**
+   * 主线程削峰切片（P27 D8/D9）：缺省 { enabled: true }（升级即削峰）；
+   * 显式 { enabled: false } = 完全省略 fork 键 = 原路径逐字（H6 A/B 归因的
+   * false 腿 + T7 零 diff 锚点）。宿主显式参数恒生效（PRESETS spread 后写入）。
+   */
+  mutationSlice?: MutationSliceOptions;
 }
 
 /** 用户标注（与 annotations.jsonl 一行对应）。session 级，与事件流分离。 */

@@ -244,4 +244,5 @@ export type {
   OfflineSessionData,
   RecordProfile,
   RecordingOptions,
+  MutationSliceOptions,
 } from "./types";

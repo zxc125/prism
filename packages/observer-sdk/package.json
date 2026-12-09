@@ -1,6 +1,6 @@
 {
   "name": "@prism-obs/observer-sdk",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "本地优先前端观测平台 · Web 采集 SDK",
   "type": "module",
   "main": "./dist/index.js",
@@ -43,11 +43,10 @@
   "publishConfig": {
     "access": "public"
   },
-  "peerDependencies": {
-    "rrweb": "^2"
+  "dependencies": {
+    "@prism-obs/rrweb": "2.4.0-prism.2"
   },
   "devDependencies": {
-    "rrweb": "^2.1.0",
     "typescript": "~5.6.2",
     "vite": "^6.0.3",
     "vite-plugin-dts": "^4",

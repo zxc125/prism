@@ -1,4 +1,5 @@
-import { record } from "rrweb";
+import { record } from "@prism-obs/rrweb";
+import type { PrismStopHandler } from "@prism-obs/rrweb";
 import { emitSignal, installSignalHooks } from "./signals";
 import { resolveRecordOptions } from "./recording-profile";
 import type {
@@ -116,8 +117,13 @@ export class SegmentRecorder {
     this.stopHooks?.();
     this.stopHooks = null;
     if (this.stopFn) {
-      this.stopFn();
+      const stop = this.stopFn;
       this.stopFn = null;
+      stop();
+      // P27 S3：slice 启用时 stop 闭包同步段挂 __prismScheduling（drainSync
+      // 同步跑完在 stopFn 内），转发 scheduling 信号——此处 push 进尾批，
+      // 随下方 sendBatch(false) 一次发出
+      this.forwardSchedulingStats(stop);
     }
     // 先等在途批完成（P17 D2）：在途批在 flush 起点已抓取段 id、归属当前段；
     // 不等则两批并发 invoke，async 化后的 append_events 到达序不再保证
@@ -152,8 +158,10 @@ export class SegmentRecorder {
     this.stopHooks?.();
     this.stopHooks = null;
     if (this.stopFn) {
-      this.stopFn();
+      const stop = this.stopFn;
       this.stopFn = null;
+      stop();
+      this.forwardSchedulingStats(stop);
     }
     if (this.segmentId && this.buffer.length) {
       const events = this.buffer;
@@ -161,6 +169,19 @@ export class SegmentRecorder {
       void this.opts.sink.appendEvents(this.segmentId, events);
     }
     this.segmentId = null;
+  }
+
+  /**
+   * P27 S3：转发 fork stop 闭包挂载的 __prismScheduling 遥测（drainSync 产物，
+   * dropped/escalateHistogram/per-phase 计时等）为 scheduling 信号。仅 slice
+   * 启用时存在（原路径 stop 无此属性——T7 零 diff 面不含本分支）。段未活跃时
+   * 丢弃（与 signal() 同语义）。
+   */
+  private forwardSchedulingStats(stop: () => void): void {
+    const stats = (stop as PrismStopHandler).__prismScheduling;
+    if (stats && this.segmentId != null) {
+      emitSignal((e) => this.buffer.push(e), this.segStart, "scheduling", stats);
+    }
   }
 
   async flush(): Promise<void> {

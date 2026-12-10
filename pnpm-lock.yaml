@@ -118,7 +118,7 @@ importers:
   packages/observer-tauri:
     dependencies:
       '@prism-obs/observer-sdk':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../observer-sdk
     devDependencies:
       '@prism-obs/rrweb':

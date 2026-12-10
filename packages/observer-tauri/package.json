@@ -40,7 +40,8 @@
     "url": "https://gitee.com/guoo139/rrweb-demo/issues"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
     "@prism-obs/observer-sdk": "workspace:*"
